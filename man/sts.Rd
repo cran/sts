@@ -9,13 +9,21 @@ sts(
   initializationVar,
   corpus,
   K,
-  maxIter = 100,
+  maxIter = 500,
   convTol = 1e-05,
   initialization = "anchor",
   kappaEstimation = "lasso",
   verbose = TRUE,
   parallelize = FALSE,
-  stmSeed = NULL
+  stmSeed = NULL,
+  logZ = c("auto", "exact", "interpolated"),
+  logZSpacing = 0.01,
+  logZMargin = 2,
+  allow.neg.change = FALSE,
+  patience = 20L,
+  kappaSolver = c("cpp", "glmnet"),
+  cores = getOption("sts.cores", 1L),
+  estepOptimizer = c("bfgs", "newton")
 )
 }
 \arguments{
@@ -38,9 +46,13 @@ the stm package).}
 \item{K}{A positive integer (of size 2 or greater) representing
 the desired number of topics.}
 
-\item{maxIter}{A positive integer representing the max number of VEM iterations allowed.}
+\item{maxIter}{Maximum number of variational EM iterations; default 500 (100
+before sts 1.7). \code{sts()} warns if it stops here before converging, and
+the fit's \code{converged} component records whether it converged.}
 
-\item{convTol}{Convergence tolerance for the variational EM estimation algorithm; Default value = 1e-5.}
+\item{convTol}{Convergence tolerance for the variational EM algorithm, a
+relative change in the bound; default 1e-5. See \code{patience} for how it
+is used.}
 
 \item{initialization}{Character argument that allows the user to specify an initialization
 method. The default choice, \code{"anchor"} to initialize prevalence according to anchor words and
@@ -56,36 +68,159 @@ document-weighted least-squares fit of the STM content effects on the centered
 levels of \code{initializationVar}, which reproduces the STM topic-word
 distributions exactly when \code{initializationVar} has two levels.}
 
-\item{kappaEstimation}{A character input specifying how kappa should be estimated. \code{"lasso"} (default) allows for
-penalties on the L1 norm.  We estimate a regularization path and then select the optimal
-shrinkage parameter using AIC. \code{"adjusted"} utilizes the lasso penalty with an adjusted aggregated Poisson regression.
-All options use an approximation framework developed in Taddy (2013) called
-Distributed Multinomial Regression which utilizes a factorized poisson
-approximation to the multinomial.  See Chen and Mankad (2025) on the implementation here.}
+\item{kappaEstimation}{How kappa is estimated. The only option is
+\code{"lasso"} (default): for each word, a Poisson regression on the
+expected word-topic counts aggregated within the levels of
+\code{initializationVar}, with an L1 penalty whose strength is chosen by AIC
+along a regularization path. This uses the factorized Poisson approximation
+to the multinomial of Taddy (2013), Distributed Multinomial Regression; see
+Chen and Mankad (2025) on the implementation here. At each M-step the new
+kappa is the average of the lasso solution and the previous kappa (a
+half-step), as in sts 1.1 to 1.6; sts 1.7.0 used the lasso solution
+alone, and the internal option \code{options(sts.kappaDamping = 0)}
+restores that. The \code{"adjusted"} option was removed in sts 1.7; it
+now gives a warning and uses \code{"lasso"}.}
 
 \item{verbose}{A logical flag indicating whether information should be
 printed to the screen.}
 
-\item{parallelize}{A logical flag indicating whether to parallelize the estimation using all but one CPU cores on your local machine.}
+\item{parallelize}{Deprecated; use \code{cores}. \code{TRUE} is treated
+as \code{cores = parallel::detectCores() - 1} with a warning.}
 
 \item{stmSeed}{A prefit STM model object (e.g., from \code{stm::stm()} with
 \code{initializationVar} as the content covariate) to initialize the STS model.
 Note this is ignored unless initialization = "stm"}
+
+\item{logZ}{How each topic's log-partition function
+\eqn{\log Z_k(a) = \log \sum_v \exp(mv_v + \kappa_{t[v,k]} + \kappa_{s[v,k]} a)}
+is evaluated in the E-step. Within an E-step this is a fixed one-dimensional
+function of the scalar latent sentiment-discourse value, shared by every
+document, and it is the only part of the objective, gradient and Hessian that
+requires a sum over the whole vocabulary. \code{"exact"} sums over all
+\eqn{V} words on every evaluation, as in sts 1.6. \code{"interpolated"}
+tabulates \eqn{\log Z_k} together with its first two derivatives once per
+E-step and uses quintic Hermite interpolation thereafter, which reduces the
+per-document cost from \eqn{O(VK)} to \eqn{O(n_d K)} for a document with
+\eqn{n_d} distinct words. Values falling outside the tabulated range are
+evaluated exactly, so no value is ever extrapolated. The default,
+\code{"auto"}, decides for each topic at every E-step: it tabulates the
+topic when that is cheaper than summing over the vocabulary for every
+document (about 20 evaluations per document, with a factor of 4 to spare)
+and uses the exact sums otherwise. (sts 1.7.0 decided once, for all
+topics, at the start.)}
+
+\item{logZSpacing}{Largest grid step for the interpolated log-partition;
+default 0.01. Topic \eqn{k} uses the step
+\eqn{h_k = \min(}\code{logZSpacing}\eqn{, 0.1/S_k)}{h_k = min(logZSpacing, 0.1/S_k)}, where
+\eqn{S_k = \max_v |\kappa_{s[v,k]}|}{S_k = max |kappa_s[, k]|}: the
+interpolation error depends on the step through \eqn{h S_k} (it is of order
+\eqn{(h S_k)^6} in the value and \eqn{S_k^2 (h S_k)^4} in the second
+derivative), so this keeps it small when a word's coefficient becomes
+large, as it can on small corpora fitted for many iterations. (sts 1.7.0
+used \code{logZSpacing} for every topic.) In our tests the error in
+\eqn{\log Z_k} stayed below about \eqn{10^{-11}} at these steps, for
+\eqn{S_k} from 1 to 400. Accuracy is not monotone in the step: the
+interpolated second derivative divides by the square of the step, so very
+fine grids eventually lose accuracy to rounding.}
+
+\item{logZMargin}{How far beyond the observed range of latent
+sentiment-discourse values to tabulate, in the same units; default 2. Larger
+values trade more grid nodes for fewer exact fallbacks and do not change
+accuracy.}
+
+\item{allow.neg.change}{Logical. sts 1.6 and earlier used
+\code{delta < convTol} as the convergence test, where \code{delta} is the
+relative change in the bound from one iteration to the next, so any
+decrease, however large, counted as convergence. The default \code{FALSE}
+tracks the best bound seen, returns that iterate and stops by the windowed
+test described under \code{patience}. \code{TRUE} restores the 1.6 rule:
+stop at the first decrease (or at an increase smaller than \code{convTol})
+and return the last iterate. (Results from sts 1.6 are not reproduced
+exactly in any case: 1.7 also changed the initialization solver, the
+log-partition computation and the reported bound; see NEWS.)}
+
+\item{patience}{Length of the window for the stopping test, when
+\code{allow.neg.change = FALSE}; default 20. The fit stops at iteration
+\eqn{t} when the best bound so far has improved by less than
+\code{convTol}, relative to its absolute value, over the last
+\code{patience} iterations, and returns the iterate with the highest
+bound. The bound is not monotone for this model: the kappa M-step moves
+toward the maximizer of an l1-penalized Poisson approximation of the
+bound, with the penalty re-selected by AIC at every iteration, rather than
+maximizing the bound itself, and the bound can fall for one iteration or
+many. A test on the change over a single iteration then stops wherever one
+step happens to be small; the windowed test stops closer to the best bound
+a fit reaches. sts 1.7.0 stopped when one step changed the bound by less
+than \code{convTol} or after \code{patience} consecutive decreases.
+Changed in sts 1.7.1; see NEWS.}
+
+\item{kappaSolver}{Solver for the kappa M-step. \code{"cpp"} (default) uses
+a dedicated Poisson-lasso solver that exploits the separable structure of the
+aggregated design (one two-coefficient problem per topic, sharing the lambda
+path and the AIC selection), with a closed-form solution when the
+initialization variable has two levels. It reproduces glmnet's lambda grid
+and path truncation and solves each problem to a tighter tolerance than
+glmnet's default, so on a small fraction of words it selects a different
+penalty than glmnet did in sts 1.6; in those cases glmnet agrees with it once
+its convergence threshold is tightened. \code{"glmnet"} uses glmnet as in sts
+1.6.}
+
+\item{cores}{Number of threads for the E-step (parallel over documents), the
+kappa M-step (parallel over words) and the spectral initialization; default
+\code{getOption("sts.cores", 1L)}. Results are identical for any number of
+threads: work is divided into blocks that depend only on the data, and
+partial sums are combined in a fixed order.}
+
+\item{estepOptimizer}{Optimizer for each document's variational problem in
+the E-step. \code{"bfgs"} (default) uses the BFGS algorithm of
+\code{stats::optim()}, as in sts 1.6 (ported to C++). \code{"newton"} uses
+Newton's method with the exact Hessian, a capped step, a diagonal shift where
+the Hessian is not positive definite and a backtracking line search; it needs
+about 7 objective evaluations per document instead of about 25 and converges
+to a tighter tolerance. That makes it about three times faster when
+\code{logZ = "exact"}, where each evaluation sums over the vocabulary, but
+no faster with the interpolated log-partition, where evaluations are cheap.
+The per-document objective can have more than one local maximum; the two
+optimizers reach the same one for over 99.5\% of documents in our tests.}
 }
 \value{
-An object of class sts
+An object of class \code{"STS"}, a list with components
 
 \item{alpha}{Estimated prevalence and sentiment-discourse values for each document and topic}
-\item{gamma}{Estimated regression coefficients that determine prevalence and sentiment/discourse for each topic}
+\item{gamma}{Estimated regression coefficients that determine prevalence and
+sentiment/discourse for each topic: one row per covariate (with an intercept),
+and columns for the prevalence of topics 1 to K-1 (relative to topic K) and the
+sentiment-discourse of topics 1 to K. These are the variational-EM point
+estimates, also returned by \code{\link{coef.STS}}; for standard errors that
+account for the uncertainty in the document-level variables, use
+\code{\link{estimateRegns}}.}
 \item{kappa}{Estimated kappa coefficients that determine sentiment-discourse and the topic-word distributions}
 \item{sigma_inv}{Inverse of the covariance matrix for the alpha parameters}
 \item{sigma}{Covariance matrix for the alpha parameters}
-\item{elbo}{the ELBO at each iteration of the estimation algorithm}
+\item{elbo}{the approximate ELBO at each iteration of the estimation
+algorithm: the Laplace variational bound of Chen and Mankad (2025),
+Proposition 1, summed over documents. sts 1.0 to 1.7.0 reported a different
+quantity, whose Laplace term had the wrong sign and half the weight on the
+log-determinant of the negative Hessian; see NEWS for 1.7.1.}
+\item{converged}{\code{TRUE} if the fit converged, \code{FALSE} if it
+stopped at \code{maxIter}}
 \item{mv}{the baseline log-transformed occurrence rate of each word in the corpus}
-\item{runtime}{Time elapsed in seconds}
+\item{runtime}{Time elapsed in seconds, including initialization (sts 1.6
+and earlier excluded it)}
 \item{vocab}{Vocabulary vector used}
 \item{mu}{Mean (fitted) values for alpha based on document-level variables * estimated
 Gamma for each document}
+\item{diagnostics}{A data frame with one row per iteration: the bound
+(\code{elbo}), its data-fit and Laplace terms (\code{elboObj},
+\code{elboLap}, where the Laplace term is
+\eqn{-\frac{1}{2}\log\det(-H_d)-\frac{1}{2}\log\det\Sigma}{-(1/2) log det(-H_d) - (1/2) log det(Sigma)} summed over documents), the mean relative changes in alpha and kappa
+(\code{achange}, \code{kchange}), and the number of documents whose
+negative Hessian was not positive definite at the E-step's optimum and was
+repaired before inversion (\code{ncholfix}, new in sts 1.7.1). New in sts 1.7.}
+\item{bestIter}{The iteration whose estimates are returned: the one with
+the highest bound, or the last with \code{allow.neg.change = TRUE}. New in
+sts 1.7.}
+\item{call}{The matched call. New in sts 1.7.}
 }
 \description{
 Estimation of the STS Model using variational EM.
